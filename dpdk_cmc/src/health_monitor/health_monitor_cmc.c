@@ -34,6 +34,27 @@ static const char *hm_vl_label(uint16_t vl_id)
 }
 
 // ============================================================================
+// DPM VL flow counters — DPM VL-ID'sine göre RX/TX base VL-IDX aralığı
+// ----------------------------------------------------------------------------
+// Her DPM 104 RX + 104 TX akış sayacı gönderir. Akış i için:
+//   RX VL-IDX = rx_base + i   (ingress, paketin DPM'e girdiği VL)
+//   TX VL-IDX = tx_base + i   (egress, DPM'in bir sonraki DPM'e gönderdiği VL)
+// Zincir mantığı: DPM-N'in TX base'i = DPM-(N+1)'in RX base'i.
+// true → bilinen DPM; false → base bilinmiyor (ham index gösterilir).
+// ============================================================================
+static bool dpm_vl_bases(uint16_t vl_id, uint16_t *rx_base, uint16_t *tx_base)
+{
+    switch (vl_id) {
+        case 2021: *rx_base = 10001; *tx_base = 10105; return true; // DPM-1
+        case 2042: *rx_base = 10105; *tx_base = 10209; return true; // DPM-2
+        case 2063: *rx_base = 10209; *tx_base = 10313; return true; // DPM-3
+        case 2084: *rx_base = 10313; *tx_base = 10417; return true; // DPM-4
+        case 2105: *rx_base = 10417; *tx_base = 10521; return true; // DPM-5
+        default:   *rx_base = 0;     *tx_base = 0;     return false;
+    }
+}
+
+// ============================================================================
 // Decode yardımcıları (her biri kendi static buffer'ında string döner;
 // aynı printf'te 2 kez kullanılabilir diye 2-slot ring)
 // ============================================================================
@@ -243,6 +264,60 @@ void print_counters_dsm(const COUNTERS_DSM *d, uint16_t vl_id, unsigned packets)
     print_counters_body(d->send_count, d->send_fail_count, d->receive_count,
                         d->crc_pass_count, d->crc_fail_count, d->pkg_drop_count,
                         DST_MAX_CONN, "DST");
+}
+#pragma GCC diagnostic pop
+
+// ============================================================================
+// COUNTERS_DPM_VL — per-VL RX/TX akış sayaçları
+// ----------------------------------------------------------------------------
+// 104 RX + 104 TX akış; tablo 2'li sütun (52 fiziksel satır) halinde basılır,
+// böylece tüm 104 akış tek tabloda görünür. Sol sütun akış 0..51, sağ sütun
+// akış 52..103. Her hücre: RX VL-IDX, RX count, TX VL-IDX, TX count.
+// ============================================================================
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress-of-packed-member"
+void print_counters_dpm_vl(const COUNTERS_DPM_VL *d, uint16_t vl_id, unsigned packets)
+{
+    if (d == NULL) return;
+    banner(vl_id, "DPM VL FLOW COUNTERS (RX/TX)", packets);
+
+    uint16_t rx_base = 0, tx_base = 0;
+    bool known = dpm_vl_bases(vl_id, &rx_base, &tx_base);
+
+    char info[128];
+    if (known) {
+        snprintf(info, sizeof(info),
+                 "RX VL %u..%u (ingress)  TX VL %u..%u (egress)  -  satir i: RX[%u+i] -> TX[%u+i]",
+                 rx_base, (unsigned)(rx_base + DPM_VL_PORT_COUNT - 1),
+                 tx_base, (unsigned)(tx_base + DPM_VL_PORT_COUNT - 1),
+                 rx_base, tx_base);
+    } else {
+        snprintf(info, sizeof(info),
+                 "VL base araligi bilinmiyor - ham akis index'i (0..%u) gosteriliyor",
+                 (unsigned)(DPM_VL_PORT_COUNT - 1));
+    }
+    printf("║  " C_DIM "%-107s" C_RESET " ║\n", info);
+    hr();
+
+    // İki yarım sütunlu başlık (her yarı: RXvl, RX count, TXvl, TX count)
+    printf("║  " C_BOLD "%-6s %-19s %-6s %-19s" C_RESET " │ "
+           C_BOLD "%-6s %-19s %-6s %-19s" C_RESET " ║\n",
+           "RXvl", "RX count", "TXvl", "TX count",
+           "RXvl", "RX count", "TXvl", "TX count");
+    hr();
+
+    const unsigned half = DPM_VL_PORT_COUNT / 2; // 52
+    for (unsigned r = 0; r < half; r++) {
+        unsigned li = r;          // sol sütundaki akış
+        unsigned ri = r + half;   // sağ sütundaki akış
+        printf("║  %-6u %-19u %-6u %-19u │ %-6u %-19u %-6u %-19u ║\n",
+               (unsigned)(rx_base + li), d->rx_count[li],
+               (unsigned)(tx_base + li), d->tx_count[li],
+               (unsigned)(rx_base + ri), d->rx_count[ri],
+               (unsigned)(tx_base + ri), d->tx_count[ri]);
+    }
+
+    table_footer();
 }
 #pragma GCC diagnostic pop
 

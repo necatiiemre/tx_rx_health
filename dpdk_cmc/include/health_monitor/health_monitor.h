@@ -70,6 +70,7 @@ typedef enum {
     HM_ITEM_COUNTERS_DSM,       // COUNTERS_DSM
     HM_ITEM_DTN_ES_MONITORING,  // tA664ESMonitoring
     HM_ITEM_DTN_SW_MONITORING,  // tA664SWMonitoring
+    HM_ITEM_COUNTERS_DPM_VL,    // COUNTERS_DPM_VL (per-VL RX/TX flow counters)
 } hm_item_kind_t;
 
 typedef struct {
@@ -83,6 +84,7 @@ typedef struct {
         COUNTERS_DSM        counters_dsm;
         tA664ESMonitoring   es_mon;
         tA664SWMonitoring   sw_mon;   // status + port[12]
+        COUNTERS_DPM_VL     counters_dpm_vl; // 104 RX + 104 TX uint32
     } payload;
 } hm_queue_item_t;
 
@@ -114,6 +116,7 @@ void print_pcs_profile_stats   (const Pcs_profile_stats   *data, uint16_t vl_id,
 void print_counters_dpm        (const COUNTERS_DPM        *data, uint16_t vl_id, unsigned packets);
 void print_counters_inter_dpm  (const COUNTERS_INTER_DPM  *data, uint16_t vl_id, unsigned packets);
 void print_counters_dsm        (const COUNTERS_DSM        *data, uint16_t vl_id, unsigned packets);
+void print_counters_dpm_vl     (const COUNTERS_DPM_VL     *data, uint16_t vl_id, unsigned packets);
 void print_dtn_es_monitoring   (const tA664ESMonitoring   *data, uint16_t vl_id, unsigned packets);
 void print_dtn_sw_monitoring   (const tA664SWMonitoring   *data, uint16_t vl_id, unsigned packets);
 

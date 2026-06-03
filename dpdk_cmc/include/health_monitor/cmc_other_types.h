@@ -41,6 +41,24 @@ typedef struct __attribute__((packed))
 
 /*inter lrm'in haberleşme countları — DPM ve DSM ayrı paketler olarak gelir*/
 
+// ============================================================================
+// DPM VL bazlı RX/TX akış sayaçları (per-VL flow counters)
+// ----------------------------------------------------------------------------
+// DPM-1..5 her biri 104 RX + 104 TX VL akışının paket sayacını tek pakette
+// gönderir. Her sayaç 4 byte (uint32), wire'da big-endian. Layout:
+//   [   0 .. 415 ] rx_count[104]  → RX VL-IDX base+i
+//   [ 416 .. 831 ] tx_count[104]  → TX VL-IDX base+i
+// Toplam 832 byte + 1 byte sequence trailer = 833 byte UDP payload.
+// RX[i] ile TX[i] aynı mantıksal akışın giriş/çıkış VL-IDX'leridir; base
+// VL-IDX'ler DPM'e göre değişir (bkz. health_monitor_cmc.c → dpm_vl_bases()).
+#define DPM_VL_PORT_COUNT 104
+
+typedef struct __attribute__((packed))
+{
+	uint32_t rx_count[DPM_VL_PORT_COUNT];   // 416 B — RX VL-IDX base+i
+	uint32_t tx_count[DPM_VL_PORT_COUNT];   // 416 B — TX VL-IDX base+i
+} COUNTERS_DPM_VL;                          // TOPLAM: 832 byte
+
 
 // NOT: Pcs_* tipleri wire formatında natural alignment kullanır (CMC firmware
 // non-packed gönderiyor; toplam 136 byte). Bu nedenle bu struct'lar packed

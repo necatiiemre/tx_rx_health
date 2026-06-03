@@ -206,6 +206,15 @@ static void swap_counters_inter_dpm(COUNTERS_INTER_DPM *c)
         c->pkg_drop_count[i]  = be64(c->pkg_drop_count[i]);
     }
 }
+
+// Per-VL akış sayaçları: 104 RX + 104 TX uint32, wire'da big-endian.
+static void swap_counters_dpm_vl(COUNTERS_DPM_VL *c)
+{
+    for (int i = 0; i < DPM_VL_PORT_COUNT; i++) {
+        c->rx_count[i] = be32(c->rx_count[i]);
+        c->tx_count[i] = be32(c->tx_count[i]);
+    }
+}
 #pragma GCC diagnostic pop
 
 // ============================================================================
@@ -228,6 +237,7 @@ static void swap_counters_inter_dpm(COUNTERS_INTER_DPM *c)
 #define HM_COUNTERS_DPM_TOTAL_LEN       (HM_FRAME_OVERHEAD + (uint16_t)sizeof(COUNTERS_DPM))
 #define HM_COUNTERS_INTER_DPM_TOTAL_LEN (HM_FRAME_OVERHEAD + (uint16_t)sizeof(COUNTERS_INTER_DPM))
 #define HM_COUNTERS_DSM_TOTAL_LEN       (HM_FRAME_OVERHEAD + (uint16_t)sizeof(COUNTERS_DSM))
+#define HM_COUNTERS_DPM_VL_TOTAL_LEN    (HM_FRAME_OVERHEAD + (uint16_t)sizeof(COUNTERS_DPM_VL)) // 833
 
 // ============================================================================
 // "unknown_len" teşhis tablosu
@@ -287,12 +297,13 @@ static void unknown_dump_dashboard(void)
         return;
     }
     printf("\n[HM] UNKNOWN-LEN observed (vl_id, total_len) histogram:\n");
-    printf("     expected sizes:  PCS=%u  ES_MON=%u  DPM=%u  INTER_DPM=%u  DSM=%u  SW_MON_P1=%u  SW_MON_P2=%u\n",
+    printf("     expected sizes:  PCS=%u  ES_MON=%u  DPM=%u  INTER_DPM=%u  DSM=%u  DPM_VL=%u  SW_MON_P1=%u  SW_MON_P2=%u\n",
            (unsigned)HM_PCS_TOTAL_LEN,
            (unsigned)HM_ES_MON_TOTAL_LEN,
            (unsigned)HM_COUNTERS_DPM_TOTAL_LEN,
            (unsigned)HM_COUNTERS_INTER_DPM_TOTAL_LEN,
            (unsigned)HM_COUNTERS_DSM_TOTAL_LEN,
+           (unsigned)HM_COUNTERS_DPM_VL_TOTAL_LEN,
            (unsigned)SW_MON_PART1_TOTAL_LEN,
            (unsigned)SW_MON_PART2_TOTAL_LEN);
     for (int i = 0; i < g_unknown_count; i++) {
@@ -335,6 +346,7 @@ static volatile uint64_t g_hm_rx_pcs               = 0;
 static volatile uint64_t g_hm_rx_counters_dpm      = 0;
 static volatile uint64_t g_hm_rx_counters_inter_dpm = 0;
 static volatile uint64_t g_hm_rx_counters_dsm      = 0;
+static volatile uint64_t g_hm_rx_counters_dpm_vl   = 0;
 static volatile uint64_t g_hm_rx_es_mon            = 0;
 static volatile uint64_t g_hm_rx_sw_mon            = 0;
 static volatile uint64_t g_hm_rx_sw_p2_orphan      = 0;
@@ -473,6 +485,12 @@ void hm_handle_packet(uint16_t vl_id, const uint8_t *payload, uint16_t len)
         swap_counters_dsm(&item.payload.counters_dsm);
         __atomic_add_fetch(&g_hm_rx_counters_dsm, 1, __ATOMIC_RELAXED);
     }
+    else if (len == HM_COUNTERS_DPM_VL_TOTAL_LEN) {
+        item.kind = HM_ITEM_COUNTERS_DPM_VL;
+        memcpy(&item.payload.counters_dpm_vl, body, sizeof(COUNTERS_DPM_VL));
+        swap_counters_dpm_vl(&item.payload.counters_dpm_vl);
+        __atomic_add_fetch(&g_hm_rx_counters_dpm_vl, 1, __ATOMIC_RELAXED);
+    }
     else {
         // Tanımlanamayan paket
         __atomic_add_fetch(&g_hm_rx_unknown_len, 1, __ATOMIC_RELAXED);
@@ -575,6 +593,9 @@ void hm_print_dashboard(void)
             case HM_ITEM_DTN_SW_MONITORING:
                 print_dtn_sw_monitoring(&it->payload.sw_mon, it->vl_id, cnt);
                 break;
+            case HM_ITEM_COUNTERS_DPM_VL:
+                print_counters_dpm_vl(&it->payload.counters_dpm_vl, it->vl_id, cnt);
+                break;
             case HM_ITEM_NONE:
             default:
                 break;
@@ -586,6 +607,7 @@ void hm_print_dashboard(void)
     uint64_t dpm_cnt        = __atomic_load_n(&g_hm_rx_counters_dpm,        __ATOMIC_RELAXED);
     uint64_t inter_dpm_cnt  = __atomic_load_n(&g_hm_rx_counters_inter_dpm,  __ATOMIC_RELAXED);
     uint64_t dsm_cnt        = __atomic_load_n(&g_hm_rx_counters_dsm,        __ATOMIC_RELAXED);
+    uint64_t dpm_vl_cnt     = __atomic_load_n(&g_hm_rx_counters_dpm_vl,     __ATOMIC_RELAXED);
     uint64_t es_cnt         = __atomic_load_n(&g_hm_rx_es_mon,              __ATOMIC_RELAXED);
     uint64_t sw_cnt         = __atomic_load_n(&g_hm_rx_sw_mon,              __ATOMIC_RELAXED);
     uint64_t sw_p2_orphan   = __atomic_load_n(&g_hm_rx_sw_p2_orphan,        __ATOMIC_RELAXED);
@@ -593,7 +615,7 @@ void hm_print_dashboard(void)
     uint64_t sw_wrong       = __atomic_load_n(&g_hm_rx_sw_on_wrong_vl,      __ATOMIC_RELAXED);
     uint64_t drops          = __atomic_load_n(&g_hm_rx_drop,                __ATOMIC_RELAXED);
 
-    printf("[HM] tick=%lu total=%lu pcs=%lu dpm=%lu inter_dpm=%lu dsm=%lu es_mon=%lu sw_mon=%lu "
+    printf("[HM] tick=%lu total=%lu pcs=%lu dpm=%lu inter_dpm=%lu dsm=%lu dpm_vl=%lu es_mon=%lu sw_mon=%lu "
            "sw_p2_orphan=%lu unknown_len=%lu sw_on_wrong_vl=%lu drops=%lu drained=%zu\n",
            (unsigned long)tick,
            (unsigned long)total,
@@ -601,6 +623,7 @@ void hm_print_dashboard(void)
            (unsigned long)dpm_cnt,
            (unsigned long)inter_dpm_cnt,
            (unsigned long)dsm_cnt,
+           (unsigned long)dpm_vl_cnt,
            (unsigned long)es_cnt,
            (unsigned long)sw_cnt,
            (unsigned long)sw_p2_orphan,
