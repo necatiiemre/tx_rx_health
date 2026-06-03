@@ -516,6 +516,17 @@ void hm_print_dashboard(void)
 
     size_t n = hm_ring_drain(drain_buf, HM_RING_CAPACITY);
 
+    // DPM VL sayaçları SANİYELİK (delta) gelir → kümülatif toplamı kendimiz
+    // tutarız. Biriktirme dedup'tan ÖNCE, drained item'ların TAMAMI üzerinde
+    // yapılır; aksi halde bir tick'te aynı DPM'den 2+ paket gelirse eksik
+    // sayardık (dedup yalnızca en son paketi yazdırmak için).
+    for (size_t i = 0; i < n; i++) {
+        if (drain_buf[i].kind == HM_ITEM_COUNTERS_DPM_VL) {
+            dpm_vl_accumulate(drain_buf[i].vl_id,
+                              &drain_buf[i].payload.counters_dpm_vl);
+        }
+    }
+
     // Aynı (vl_id, kind) için bir tick içinde gelen birden çok paketten
     // SADECE en sonuncusunu yazdır; başlıkta "×N" notu olarak toplam sayı.
     // En kötü durum 256 item × 256 item lineer arama ~64K karşılaştırma — bu
@@ -594,8 +605,9 @@ void hm_print_dashboard(void)
                 print_dtn_sw_monitoring(&it->payload.sw_mon, it->vl_id, cnt);
                 break;
             case HM_ITEM_COUNTERS_DPM_VL:
+                // Biriktirme yukarıda tüm item'lar için yapıldı; burada sadece
+                // kümülatif toplamı yazdır.
                 print_counters_dpm_vl(&it->payload.counters_dpm_vl, it->vl_id, cnt);
-                dpm_vl_store_update(it->vl_id, &it->payload.counters_dpm_vl);
                 break;
             case HM_ITEM_NONE:
             default:

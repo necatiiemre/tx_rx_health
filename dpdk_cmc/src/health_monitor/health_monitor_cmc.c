@@ -281,75 +281,25 @@ void print_counters_dsm(const COUNTERS_DSM *d, uint16_t vl_id, unsigned packets)
 #pragma GCC diagnostic pop
 
 // ============================================================================
-// COUNTERS_DPM_VL — per-VL RX/TX akış sayaçları
+// DPM VL kümülatif sayaç biriktirici (accumulator)
 // ----------------------------------------------------------------------------
-// 104 RX + 104 TX akış; tablo 2'li sütun (52 fiziksel satır) halinde basılır,
-// böylece tüm 104 akış tek tabloda görünür. Sol sütun akış 0..51, sağ sütun
-// akış 52..103. Her hücre: RX VL-IDX, RX count, TX VL-IDX, TX count.
+// ÖNEMLİ: Gelen paket KÜMÜLATİF DEĞİL — her paket o ~1 sn'lik pencerede
+// yapılan TX/RX'i (delta) taşır. Toplam TX/RX'i ve kümülatif kaybı
+// görebilmek için bu saniyelik değerleri kendi tarafımızda biriktiriyoruz.
+// Biriktirme dashboard thread'inde (tek tüketici) yapılır → kilit gerekmez.
+// Bir tick'te aynı DPM'den 2+ paket gelirse hepsi toplanmalı; bu yüzden
+// hm_print_dashboard drained item'ların TAMAMI üzerinde (dedup'tan önce)
+// dpm_vl_accumulate() çağırır.
 // ============================================================================
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Waddress-of-packed-member"
-void print_counters_dpm_vl(const COUNTERS_DPM_VL *d, uint16_t vl_id, unsigned packets)
-{
-    if (d == NULL) return;
-    banner(vl_id, "DPM VL FLOW COUNTERS (RX/TX)", packets);
+typedef struct {
+    uint64_t rx_total[DPM_VL_PORT_COUNT];   // kümülatif RX (akış i = base+i)
+    uint64_t tx_total[DPM_VL_PORT_COUNT];   // kümülatif TX
+    bool     valid;                         // en az bir paket biriktirildi mi
+} dpm_vl_accum_t;
 
-    uint16_t rx_base = 0, tx_base = 0;
-    bool known = dpm_vl_bases(vl_id, &rx_base, &tx_base);
+static dpm_vl_accum_t g_dpm_accum[5];       // index 0..4 → DPM-1..5
 
-    char info[128];
-    if (known) {
-        snprintf(info, sizeof(info),
-                 "RX VL %u..%u (ingress)  TX VL %u..%u (egress)  -  satir i: RX[%u+i] -> TX[%u+i]",
-                 rx_base, (unsigned)(rx_base + DPM_VL_PORT_COUNT - 1),
-                 tx_base, (unsigned)(tx_base + DPM_VL_PORT_COUNT - 1),
-                 rx_base, tx_base);
-    } else {
-        snprintf(info, sizeof(info),
-                 "VL base araligi bilinmiyor - ham akis index'i (0..%u) gosteriliyor",
-                 (unsigned)(DPM_VL_PORT_COUNT - 1));
-    }
-    printf("║  " C_DIM "%-107s" C_RESET " ║\n", info);
-    hr();
-
-    // İki yarım sütunlu başlık (her yarı: RXvl, RX count, TXvl, TX count)
-    printf("║  " C_BOLD "%-6s %-19s %-6s %-19s" C_RESET " │ "
-           C_BOLD "%-6s %-19s %-6s %-19s" C_RESET " ║\n",
-           "RXvl", "RX count", "TXvl", "TX count",
-           "RXvl", "RX count", "TXvl", "TX count");
-    hr();
-
-    const unsigned half = DPM_VL_PORT_COUNT / 2; // 52
-    for (unsigned r = 0; r < half; r++) {
-        unsigned li = r;          // sol sütundaki akış
-        unsigned ri = r + half;   // sağ sütundaki akış
-        printf("║  %-6u %-19u %-6u %-19u │ %-6u %-19u %-6u %-19u ║\n",
-               (unsigned)(rx_base + li), d->rx_count[li],
-               (unsigned)(tx_base + li), d->tx_count[li],
-               (unsigned)(rx_base + ri), d->rx_count[ri],
-               (unsigned)(tx_base + ri), d->tx_count[ri]);
-    }
-
-    table_footer();
-}
-#pragma GCC diagnostic pop
-
-// ============================================================================
-// Inter-DPM VL paket kaybı (cross-DPM)
-// ----------------------------------------------------------------------------
-// Komşu DPM'ler zincir halinde: DPM-N'in TX VL aralığı = DPM-(N+1)'in RX VL
-// aralığı ve index hizalı (DPM-N.tx_count[i] ↔ DPM-(N+1).rx_count[i], aynı
-// VL-IDX). Kümülatif kayıp = sender.tx_count[i] - receiver.rx_count[i];
-// yalnızca loss>0 (gerçek kayıp) satırları gösterilir. Her DPM kendi paketini
-// ~1 Hz gönderir → en son snapshot'lar karşılaştırılır (skew ihmal).
-//   Eşleşmeyen uçlar (loss tablosuna girmez):
-//     DPM-1.RX (10001-10104) — gönderen yok
-//     DPM-5.TX (10521-10624) — alıcı yok
-// ============================================================================
-static COUNTERS_DPM_VL g_dpm_snap[5];        // index 0..4 → DPM-1..5
-static bool            g_dpm_snap_valid[5];
-
-static int dpm_snap_index(uint16_t vl_id)
+static int dpm_index(uint16_t vl_id)
 {
     switch (vl_id) {
         case 2021: return 0;
@@ -361,22 +311,105 @@ static int dpm_snap_index(uint16_t vl_id)
     }
 }
 
-// Dashboard thread'inden çağrılır; ilgili DPM'in en son snapshot'ını saklar.
-void dpm_vl_store_update(uint16_t vl_id, const COUNTERS_DPM_VL *d)
-{
-    int idx = dpm_snap_index(vl_id);
-    if (idx < 0 || d == NULL) return;
-    g_dpm_snap[idx]       = *d;
-    g_dpm_snap_valid[idx] = true;
-}
-
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
+// Bir paketin saniyelik TX/RX değerlerini ilgili DPM'in kümülatif toplamına ekler.
+void dpm_vl_accumulate(uint16_t vl_id, const COUNTERS_DPM_VL *d)
+{
+    int idx = dpm_index(vl_id);
+    if (idx < 0 || d == NULL) return;
+    for (unsigned i = 0; i < (unsigned)DPM_VL_PORT_COUNT; i++) {
+        g_dpm_accum[idx].rx_total[i] += d->rx_count[i];
+        g_dpm_accum[idx].tx_total[i] += d->tx_count[i];
+    }
+    g_dpm_accum[idx].valid = true;
+}
+#pragma GCC diagnostic pop
+
+// ============================================================================
+// COUNTERS_DPM_VL — per-VL RX/TX akış sayaçları (kümülatif gösterim)
+// ----------------------------------------------------------------------------
+// 104 RX + 104 TX akış; tablo 2'li sütun (52 fiziksel satır) halinde basılır,
+// böylece tüm 104 akış tek tabloda görünür. Sol sütun akış 0..51, sağ sütun
+// akış 52..103. Her hücre: RX VL-IDX, RX count, TX VL-IDX, TX count.
+// ============================================================================
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress-of-packed-member"
+void print_counters_dpm_vl(const COUNTERS_DPM_VL *d, uint16_t vl_id, unsigned packets)
+{
+    if (d == NULL) return;
+    banner(vl_id, "DPM VL FLOW COUNTERS (RX/TX, kumulatif)", packets);
+
+    uint16_t rx_base = 0, tx_base = 0;
+    bool known = dpm_vl_bases(vl_id, &rx_base, &tx_base);
+    int  idx   = dpm_index(vl_id);
+
+    // Gösterilecek değerler KÜMÜLATİF toplamdır (paket saniyelik gelir,
+    // biriktirici tutar). Bilinmeyen VL için biriktirici slotu yoksa son
+    // paketin ham saniyelik değerleri gösterilir.
+    uint64_t rx[DPM_VL_PORT_COUNT], tx[DPM_VL_PORT_COUNT];
+    if (idx >= 0) {
+        for (unsigned i = 0; i < (unsigned)DPM_VL_PORT_COUNT; i++) {
+            rx[i] = g_dpm_accum[idx].rx_total[i];
+            tx[i] = g_dpm_accum[idx].tx_total[i];
+        }
+    } else {
+        for (unsigned i = 0; i < (unsigned)DPM_VL_PORT_COUNT; i++) {
+            rx[i] = d->rx_count[i];
+            tx[i] = d->tx_count[i];
+        }
+    }
+
+    char info[128];
+    if (known) {
+        snprintf(info, sizeof(info),
+                 "RX VL %u..%u (ingress)  TX VL %u..%u (egress)  -  kumulatif toplam (boot'tan beri)",
+                 rx_base, (unsigned)(rx_base + DPM_VL_PORT_COUNT - 1),
+                 tx_base, (unsigned)(tx_base + DPM_VL_PORT_COUNT - 1));
+    } else {
+        snprintf(info, sizeof(info),
+                 "VL base araligi bilinmiyor - ham saniyelik deger, ham akis index'i (0..%u)",
+                 (unsigned)(DPM_VL_PORT_COUNT - 1));
+    }
+    printf("║  " C_DIM "%-107s" C_RESET " ║\n", info);
+    hr();
+
+    // İki yarım sütunlu başlık (her yarı: RXvl, RX count, TXvl, TX count)
+    printf("║  " C_BOLD "%-6s %-19s %-6s %-19s" C_RESET " │ "
+           C_BOLD "%-6s %-19s %-6s %-19s" C_RESET " ║\n",
+           "RXvl", "RX total", "TXvl", "TX total",
+           "RXvl", "RX total", "TXvl", "TX total");
+    hr();
+
+    const unsigned half = DPM_VL_PORT_COUNT / 2; // 52
+    for (unsigned r = 0; r < half; r++) {
+        unsigned li = r;          // sol sütundaki akış
+        unsigned ri = r + half;   // sağ sütundaki akış
+        printf("║  %-6u %-19" PRIu64 " %-6u %-19" PRIu64 " │ %-6u %-19" PRIu64 " %-6u %-19" PRIu64 " ║\n",
+               (unsigned)(rx_base + li), rx[li], (unsigned)(tx_base + li), tx[li],
+               (unsigned)(rx_base + ri), rx[ri], (unsigned)(tx_base + ri), tx[ri]);
+    }
+
+    table_footer();
+}
+#pragma GCC diagnostic pop
+
+// ============================================================================
+// Inter-DPM VL paket kaybı (cross-DPM)
+// ----------------------------------------------------------------------------
+// Komşu DPM'ler zincir halinde: DPM-N'in TX VL aralığı = DPM-(N+1)'in RX VL
+// aralığı ve index hizalı (DPM-N.tx ↔ DPM-(N+1).rx, aynı VL-IDX).
+// Kümülatif kayıp = sender.tx_total[i] - receiver.rx_total[i] (biriktirilmiş
+// toplamlar üzerinden); yalnızca loss>0 (gerçek kayıp) satırları gösterilir.
+//   Eşleşmeyen uçlar (loss tablosuna girmez):
+//     DPM-1.RX (10001-10104) — gönderen yok
+//     DPM-5.TX (10521-10624) — alıcı yok
+// ============================================================================
 void print_dpm_vl_loss_table(void)
 {
-    // Hiç DPM VL paketi görülmediyse tabloyu basma.
+    // Hiç DPM VL paketi biriktirilmediyse tabloyu basma.
     bool any_valid = false;
-    for (int k = 0; k < 5; k++) any_valid |= g_dpm_snap_valid[k];
+    for (int k = 0; k < 5; k++) any_valid |= g_dpm_accum[k].valid;
     if (!any_valid) return;
 
     static const struct {
@@ -400,13 +433,13 @@ void print_dpm_vl_loss_table(void)
     unsigned lossy_rows = 0;
 
     for (int L = 0; L < 4; L++) {
-        int si = dpm_snap_index(links[L].sender_vl);
-        int ri = dpm_snap_index(links[L].recv_vl);
+        int si = dpm_index(links[L].sender_vl);
+        int ri = dpm_index(links[L].recv_vl);
         if (si < 0 || ri < 0) continue;
 
-        if (!g_dpm_snap_valid[si] || !g_dpm_snap_valid[ri]) {
+        if (!g_dpm_accum[si].valid || !g_dpm_accum[ri].valid) {
             char note[128];
-            snprintf(note, sizeof(note), "%s : veri bekleniyor (snapshot eksik)", links[L].label);
+            snprintf(note, sizeof(note), "%s : veri bekleniyor (paket gelmedi)", links[L].label);
             printf("║  " C_DIM "%-107s" C_RESET " ║\n", note);
             continue;
         }
@@ -416,13 +449,13 @@ void print_dpm_vl_loss_table(void)
         dpm_vl_bases(links[L].sender_vl, &rx_base, &tx_base);
 
         for (unsigned i = 0; i < (unsigned)DPM_VL_PORT_COUNT; i++) {
-            uint32_t tx = g_dpm_snap[si].tx_count[i];
-            uint32_t rx = g_dpm_snap[ri].rx_count[i];
-            if (tx <= rx) continue;                 // sadece loss>0
-            uint64_t loss = (uint64_t)tx - (uint64_t)rx;
+            uint64_t tx = g_dpm_accum[si].tx_total[i];   // kümülatif gönderilen
+            uint64_t rx = g_dpm_accum[ri].rx_total[i];   // kümülatif alınan
+            if (tx <= rx) continue;                       // sadece loss>0
+            uint64_t loss = tx - rx;
             grand_loss += loss;
             lossy_rows++;
-            printf("║  %-16s │ %-10u │ %-24u │ %-24u │ " C_RED "%-22" PRIu64 C_RESET " ║\n",
+            printf("║  %-16s │ %-10u │ %-24" PRIu64 " │ %-24" PRIu64 " │ " C_RED "%-22" PRIu64 C_RESET " ║\n",
                    links[L].label, (unsigned)(tx_base + i), tx, rx, loss);
         }
     }
@@ -439,7 +472,6 @@ void print_dpm_vl_loss_table(void)
 
     table_footer();
 }
-#pragma GCC diagnostic pop
 
 // ============================================================================
 // tA664ESMonitoring
