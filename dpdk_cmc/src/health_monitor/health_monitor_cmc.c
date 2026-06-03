@@ -12,6 +12,8 @@
 #define C_BOLD   "\x1b[1m"
 #define C_YELLOW "\x1b[33m"
 #define C_DIM    "\x1b[2m"
+#define C_RED    "\x1b[31m"
+#define C_GREEN  "\x1b[32m"
 
 // Toplam tablo genişliği (Çerçeveler hariç iç alan)
 #define HM_TABLE_WIDTH 112
@@ -160,6 +162,17 @@ static void table_footer(void)
     printf(C_CYAN C_BOLD);
     printf("╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝\n");
     printf(C_RESET "\n");
+}
+
+// VL-ID etiketi olmayan, serbest başlıklı banner (cross-DPM özet tabloları için).
+static void banner_plain(const char *title)
+{
+    printf("\n" C_CYAN C_BOLD);
+    printf("╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗\n");
+    int pad = HM_TABLE_WIDTH - (int)strlen(title);
+    printf("║ %s%*s ║\n", title, (pad > 0 ? pad : 0), "");
+    printf("╠════════════════════════════════════════════════════════════════════════════════════════════════════════════════╣\n");
+    printf(C_RESET);
 }
 
 // ============================================================================
@@ -315,6 +328,113 @@ void print_counters_dpm_vl(const COUNTERS_DPM_VL *d, uint16_t vl_id, unsigned pa
                (unsigned)(tx_base + li), d->tx_count[li],
                (unsigned)(rx_base + ri), d->rx_count[ri],
                (unsigned)(tx_base + ri), d->tx_count[ri]);
+    }
+
+    table_footer();
+}
+#pragma GCC diagnostic pop
+
+// ============================================================================
+// Inter-DPM VL paket kaybı (cross-DPM)
+// ----------------------------------------------------------------------------
+// Komşu DPM'ler zincir halinde: DPM-N'in TX VL aralığı = DPM-(N+1)'in RX VL
+// aralığı ve index hizalı (DPM-N.tx_count[i] ↔ DPM-(N+1).rx_count[i], aynı
+// VL-IDX). Kümülatif kayıp = sender.tx_count[i] - receiver.rx_count[i];
+// yalnızca loss>0 (gerçek kayıp) satırları gösterilir. Her DPM kendi paketini
+// ~1 Hz gönderir → en son snapshot'lar karşılaştırılır (skew ihmal).
+//   Eşleşmeyen uçlar (loss tablosuna girmez):
+//     DPM-1.RX (10001-10104) — gönderen yok
+//     DPM-5.TX (10521-10624) — alıcı yok
+// ============================================================================
+static COUNTERS_DPM_VL g_dpm_snap[5];        // index 0..4 → DPM-1..5
+static bool            g_dpm_snap_valid[5];
+
+static int dpm_snap_index(uint16_t vl_id)
+{
+    switch (vl_id) {
+        case 2021: return 0;
+        case 2042: return 1;
+        case 2063: return 2;
+        case 2084: return 3;
+        case 2105: return 4;
+        default:   return -1;
+    }
+}
+
+// Dashboard thread'inden çağrılır; ilgili DPM'in en son snapshot'ını saklar.
+void dpm_vl_store_update(uint16_t vl_id, const COUNTERS_DPM_VL *d)
+{
+    int idx = dpm_snap_index(vl_id);
+    if (idx < 0 || d == NULL) return;
+    g_dpm_snap[idx]       = *d;
+    g_dpm_snap_valid[idx] = true;
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress-of-packed-member"
+void print_dpm_vl_loss_table(void)
+{
+    // Hiç DPM VL paketi görülmediyse tabloyu basma.
+    bool any_valid = false;
+    for (int k = 0; k < 5; k++) any_valid |= g_dpm_snap_valid[k];
+    if (!any_valid) return;
+
+    static const struct {
+        uint16_t    sender_vl;   // TX tarafı (DPM-N)
+        uint16_t    recv_vl;     // RX tarafı (DPM-N+1)
+        const char *label;
+    } links[4] = {
+        {2021, 2042, "DPM-1->DPM-2"},
+        {2042, 2063, "DPM-2->DPM-3"},
+        {2063, 2084, "DPM-3->DPM-4"},
+        {2084, 2105, "DPM-4->DPM-5"},
+    };
+
+    banner_plain("INTER-DPM VL PACKET LOSS  (loss = TX_sender - RX_receiver, sadece loss>0)");
+
+    printf("║  " C_BOLD "%-16s │ %-10s │ %-24s │ %-24s │ %-22s" C_RESET " ║\n",
+           "Link", "VL-IDX", "TX (sender)", "RX (receiver)", "Loss");
+    hr();
+
+    uint64_t grand_loss = 0;
+    unsigned lossy_rows = 0;
+
+    for (int L = 0; L < 4; L++) {
+        int si = dpm_snap_index(links[L].sender_vl);
+        int ri = dpm_snap_index(links[L].recv_vl);
+        if (si < 0 || ri < 0) continue;
+
+        if (!g_dpm_snap_valid[si] || !g_dpm_snap_valid[ri]) {
+            char note[128];
+            snprintf(note, sizeof(note), "%s : veri bekleniyor (snapshot eksik)", links[L].label);
+            printf("║  " C_DIM "%-107s" C_RESET " ║\n", note);
+            continue;
+        }
+
+        // Link'in paylaşılan VL-IDX base'i = sender'ın TX base'i.
+        uint16_t rx_base = 0, tx_base = 0;
+        dpm_vl_bases(links[L].sender_vl, &rx_base, &tx_base);
+
+        for (unsigned i = 0; i < (unsigned)DPM_VL_PORT_COUNT; i++) {
+            uint32_t tx = g_dpm_snap[si].tx_count[i];
+            uint32_t rx = g_dpm_snap[ri].rx_count[i];
+            if (tx <= rx) continue;                 // sadece loss>0
+            uint64_t loss = (uint64_t)tx - (uint64_t)rx;
+            grand_loss += loss;
+            lossy_rows++;
+            printf("║  %-16s │ %-10u │ %-24u │ %-24u │ " C_RED "%-22" PRIu64 C_RESET " ║\n",
+                   links[L].label, (unsigned)(tx_base + i), tx, rx, loss);
+        }
+    }
+
+    if (lossy_rows == 0) {
+        printf("║  " C_GREEN "%-107s" C_RESET " ║\n",
+               "Tum linkler dengeli — paket kaybi yok.");
+    } else {
+        char sum[128];
+        snprintf(sum, sizeof(sum), "TOPLAM: %u VL'de kayip, toplam %" PRIu64 " paket kayboldu.",
+                 lossy_rows, grand_loss);
+        printf("║  " C_BOLD C_RED "%-107s" C_RESET " ║\n", sum);
     }
 
     table_footer();

@@ -595,12 +595,16 @@ void hm_print_dashboard(void)
                 break;
             case HM_ITEM_COUNTERS_DPM_VL:
                 print_counters_dpm_vl(&it->payload.counters_dpm_vl, it->vl_id, cnt);
+                dpm_vl_store_update(it->vl_id, &it->payload.counters_dpm_vl);
                 break;
             case HM_ITEM_NONE:
             default:
                 break;
         }
     }
+
+    // Per-DPM tablolar basıldı; komşu DPM'ler arası VL paket kaybı özeti.
+    print_dpm_vl_loss_table();
 
     uint64_t total          = __atomic_load_n(&g_hm_rx_total,              __ATOMIC_RELAXED);
     uint64_t pcs_cnt        = __atomic_load_n(&g_hm_rx_pcs,                 __ATOMIC_RELAXED);

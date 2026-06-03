@@ -117,6 +117,16 @@ void print_counters_dpm        (const COUNTERS_DPM        *data, uint16_t vl_id,
 void print_counters_inter_dpm  (const COUNTERS_INTER_DPM  *data, uint16_t vl_id, unsigned packets);
 void print_counters_dsm        (const COUNTERS_DSM        *data, uint16_t vl_id, unsigned packets);
 void print_counters_dpm_vl     (const COUNTERS_DPM_VL     *data, uint16_t vl_id, unsigned packets);
+
+// ============================================================================
+// Inter-DPM VL paket kaybı (cross-DPM özet) — health_monitor_cmc.c içinde.
+//   dpm_vl_store_update : dashboard her DPM VL paketini işlerken çağırır;
+//                         ilgili DPM'in en son snapshot'ını saklar.
+//   print_dpm_vl_loss_table : dashboard sonunda komşu DPM'ler arası
+//                         TX(sender) - RX(receiver) farkını (loss>0) basar.
+// ============================================================================
+void dpm_vl_store_update(uint16_t vl_id, const COUNTERS_DPM_VL *data);
+void print_dpm_vl_loss_table(void);
 void print_dtn_es_monitoring   (const tA664ESMonitoring   *data, uint16_t vl_id, unsigned packets);
 void print_dtn_sw_monitoring   (const tA664SWMonitoring   *data, uint16_t vl_id, unsigned packets);
 
